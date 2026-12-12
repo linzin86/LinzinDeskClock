@@ -37,6 +37,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatDelegate
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -97,6 +99,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -153,13 +156,14 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.random.Random
-import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -230,13 +234,13 @@ fun getSystemDefaultLocale(): Locale {
     }
 }
 
-private val cachedDateFormats = mutableMapOf<String, SimpleDateFormat>()
+private val cachedDateFormats = ConcurrentHashMap<String, ThreadLocal<SimpleDateFormat>>()
 
 private fun getCachedDateFormat(pattern: String, locale: Locale = Locale.US): SimpleDateFormat {
     val key = "$pattern|${locale.toLanguageTag()}"
-    return cachedDateFormats.getOrPut(key) {
-        SimpleDateFormat(pattern, locale)
-    }
+    return cachedDateFormats.computeIfAbsent(key) {
+        ThreadLocal.withInitial { SimpleDateFormat(pattern, locale) }
+    }.get()
 }
 
 fun formatCornerDate(timeMillis: Long, languageTag: String): String {
@@ -310,12 +314,13 @@ fun getCurrentLanguageTag(context: Context): String {
 /**
  * 查詢未來 48 小時內的日曆行程（支援單日、跨日全天行程與進行中事件）
  */
-fun fetchUpcomingCalendarEvents(context: Context): List<UpcomingCalendarEvent> {
+suspend fun fetchUpcomingCalendarEvents(context: Context): List<UpcomingCalendarEvent> =
+    withContext(Dispatchers.IO) {
     val hasPermission = ContextCompat.checkSelfPermission(
         context,
         Manifest.permission.READ_CALENDAR
     ) == PackageManager.PERMISSION_GRANTED
-    if (!hasPermission) return emptyList()
+    if (!hasPermission) return@withContext emptyList()
 
     val eventList = mutableListOf<UpcomingCalendarEvent>()
     val now = System.currentTimeMillis()
@@ -423,24 +428,45 @@ fun fetchUpcomingCalendarEvents(context: Context): List<UpcomingCalendarEvent> {
                 }
             }
         }
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         Log.e("DeskClockCalendar", "Error querying calendar instances", e)
     }
 
-    return eventList
+    eventList
 }
 
 /**
  * 非同步發送 Shell 指令至系統（如調用 cmd device_state）
  */
-fun executeShellCommand(command: String) {
-    CoroutineScope(Dispatchers.IO).launch {
-        try {
+private fun MainActivity.executeShellCommand(
+    command: String,
+    onResult: (Boolean) -> Unit
+) {
+    lifecycleScope.launch(Dispatchers.IO) {
+        val succeeded = try {
             val process = ProcessBuilder("sh", "-c", command).start()
-            process.waitFor()
-            Log.d("FoldDeskClock", "Executed: $command")
+            try {
+                val exitCode = process.waitFor()
+                if (exitCode == 0) {
+                    Log.d("FoldDeskClock", "Executed: $command")
+                    true
+                } else {
+                    Log.e("FoldDeskClock", "Command failed with exit code $exitCode: $command")
+                    false
+                }
+            } finally {
+                process.destroy()
+            }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e("FoldDeskClock", "Failed: $command", e)
+            false
+        }
+        withContext(Dispatchers.Main) {
+            onResult(succeeded)
         }
     }
 }
@@ -565,7 +591,7 @@ suspend fun fetchBestLocation(context: Context): Location? = withContext(Dispatc
 }
 
 /**
- * 整合抓取定位（優先真實定位 -> 歷史有效座標 -> 室內 IP 備援）、反向地理編碼與 Open-Meteo 天氣
+ * 整合抓取定位（優先真實定位 -> 歷史有效座標）、反向地理編碼與 Open-Meteo 天氣
  */
 suspend fun fetchAndApplyWeather(
     context: Context,
@@ -595,19 +621,17 @@ suspend fun fetchAndApplyWeather(
             if (savedLat != null && savedLon != null) {
                 lat = savedLat
                 lon = savedLon
-            } else {
-                // 3. 若該裝置從未取得過任何定位，才使用 IP 定位備援
-                val ipLoc = fetchIpLocationFallback()
-                if (ipLoc != null) {
-                    lat = ipLoc.first
-                    lon = ipLoc.second
-                    detectedCity = ipLoc.third
-                }
             }
         }
 
-        val finalLat = lat ?: 24.838
-        val finalLon = lon ?: 121.017
+        if (lat == null || lon == null) {
+            withContext(Dispatchers.Main) {
+                onResult(null)
+            }
+            return@withContext
+        }
+        val finalLat = lat
+        val finalLon = lon
 
         val langTag = if (currentAppLocaleTag == "system") {
             getSystemDefaultLocale().toLanguageTag()
@@ -643,34 +667,13 @@ suspend fun fetchAndApplyWeather(
         withContext(Dispatchers.Main) {
             onResult(data)
         }
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         Log.e("DeskClockWeather", "Failed to fetch and apply weather", e)
-    }
-}
-
-/**
- * 室內 IP 定位備援（僅讀取 city 欄位，不退回讀取省/州級 regionName）
- */
-private fun fetchIpLocationFallback(): Triple<Double, Double, String?>? {
-    return try {
-        val conn = (URL("http://ip-api.com/json/?fields=status,city,lat,lon").openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 5000
-            readTimeout = 5000
-            connect()
+        withContext(Dispatchers.Main) {
+            onResult(null)
         }
-        val text = conn.inputStream.bufferedReader().use { it.readText() }
-        val json = JSONObject(text)
-        if (json.optString("status") == "success") {
-            val lat = json.getDouble("lat")
-            val lon = json.getDouble("lon")
-            val city = json.optString("city", "").trim().takeIf { it.isNotBlank() }
-            Triple(lat, lon, city)
-        } else {
-            null
-        }
-    } catch (_: Exception) {
-        null
     }
 }
 
@@ -680,67 +683,55 @@ private fun fetchIpLocationFallback(): Triple<Double, Double, String?>? {
 private fun fetchCityNameFallback(lat: Double, lon: Double, languageTag: String): String? {
     return try {
         val urlStr = "https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=$lat&longitude=$lon&localityLanguage=$languageTag"
-        val connection = try {
-            (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 6000
-                readTimeout = 6000
-                connect()
-            }
-        } catch (e: javax.net.ssl.SSLException) {
-            val httpUrlStr = urlStr.replaceFirst("https://", "http://")
-            (URL(httpUrlStr).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 6000
-                readTimeout = 6000
-                connect()
-            }
+        val connection = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 6000
+            readTimeout = 6000
         }
+        try {
+            val responseText = connection.inputStream.bufferedReader().use { it.readText() }
+            val json = JSONObject(responseText)
 
-        val responseText = connection.inputStream.bufferedReader().use { it.readText() }
-        val json = JSONObject(responseText)
+            val countryName = json.optString("countryName", "").trim()
+            val subdivision = json.optString("principalSubdivision", "").trim()
 
-        val countryName = json.optString("countryName", "").trim()
-        val subdivision = json.optString("principalSubdivision", "").trim()
+            val directCity = listOf(
+                json.optString("locality", "").trim(),
+                json.optString("city", "").trim()
+            ).firstOrNull { it.isNotBlank() && it != countryName && it != subdivision }
 
-        // 1. 優先讀取具體城市或鄉鎮市區欄位，並確保不與國家或一級省州名稱重複
-        val directCity = listOf(
-            json.optString("locality", "").trim(),
-            json.optString("city", "").trim()
-        ).firstOrNull { it.isNotBlank() && it != countryName && it != subdivision }
-
-        if (directCity != null) return directCity
-
-        // 2. 從 administrative 陣列中嚴格篩選 adminLevel 5~8（縣市、區、鄉鎮層級）
-        val adminArray = json.optJSONObject("localityInfo")?.optJSONArray("administrative")
-        if (adminArray != null) {
-            for (i in adminArray.length() - 1 downTo 0) {
-                val item = adminArray.optJSONObject(i) ?: continue
-                val level = item.optInt("adminLevel", 0)
-                if (level in 5..8) {
-                    val candidate = item.optString("name", "").trim()
-                    if (candidate.isNotBlank() && candidate != countryName && candidate != subdivision) {
-                        return candidate
+            if (directCity != null) {
+                directCity
+            } else {
+                val adminArray = json.optJSONObject("localityInfo")?.optJSONArray("administrative")
+                if (adminArray != null) {
+                    (adminArray.length() - 1 downTo 0).firstNotNullOfOrNull { index ->
+                        val item = adminArray.optJSONObject(index) ?: return@firstNotNullOfOrNull null
+                        val level = item.optInt("adminLevel", 0)
+                        val candidate = item.optString("name", "").trim()
+                        candidate.takeIf {
+                            level in 5..8 && it.isNotBlank() &&
+                                    it != countryName && it != subdivision
+                        }
                     }
+                } else {
+                    null
                 }
             }
+        } finally {
+            connection.disconnect()
         }
-
-        // 若無法精確解析到城市層級，回傳 null 交由上層顯示「目前位置 / 現在地」
-        null
     } catch (_: Exception) {
         null
     }
 }
 
 /**
- * 查詢 Open-Meteo 天氣預報 API 並解析（含連線容錯與 HTTP 備援）
+ * 查詢 Open-Meteo 天氣預報 API 並解析
  */
 suspend fun fetchOpenMeteoWeather(lat: Double, lon: Double, cityName: String): WeatherInfo? = withContext(Dispatchers.IO) {
     // 加上 forecast_days=2 只抓今明兩天（48小時），大幅縮小封包體積並加快回應速度
     val httpsUrl = "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon&current=temperature_2m,weather_code&hourly=temperature_2m,weather_code&forecast_days=2&timezone=auto"
-    val httpUrl = httpsUrl.replaceFirst("https://", "http://")
-
     fun requestJson(targetUrl: String, timeoutMs: Int): String {
         val conn = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
@@ -763,14 +754,7 @@ suspend fun fetchOpenMeteoWeather(lat: Double, lon: Double, cityName: String): W
     }
 
     try {
-        // 1. 先嘗試 HTTPS（6 秒逾時，避免握手卡死拖太久）
-        // 2. 無論是憑證過期 (SSLException) 或握手逾時 (SocketTimeoutException)，皆立即改走 HTTP 備援
-        val responseText = try {
-            requestJson(httpsUrl, timeoutMs = 6000)
-        } catch (e: Exception) {
-            Log.w("DeskClockWeather", "HTTPS failed (${e.javaClass.simpleName}), retrying via HTTP...")
-            requestJson(httpUrl, timeoutMs = 8000)
-        }
+        val responseText = requestJson(httpsUrl, timeoutMs = 6000)
 
         val root = JSONObject(responseText)
 
@@ -783,41 +767,36 @@ suspend fun fetchOpenMeteoWeather(lat: Double, lon: Double, cityName: String): W
         val temps = hourlyObj.getJSONArray("temperature_2m")
         val codes = hourlyObj.getJSONArray("weather_code")
 
-        val nowCal = Calendar.getInstance()
-        val currentHourInt = nowCal.get(Calendar.HOUR_OF_DAY)
-
         val hourlyResult = mutableListOf<HourlyWeather>()
         val inFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm", Locale.US)
+        val timezone = root.optString("timezone").takeIf { it.isNotBlank() }
+        if (timezone != null) {
+            inFormat.timeZone = TimeZone.getTimeZone(timezone)
+        }
+        val nowCal = Calendar.getInstance(inFormat.timeZone).apply {
+            timeInMillis = System.currentTimeMillis()
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val currentHourStart = nowCal.timeInMillis
 
         for (i in 0 until times.length()) {
             val tStr = times.getString(i)
             val date = inFormat.parse(tStr)
-            if (date != null) {
-                val cal = Calendar.getInstance().apply { time = date }
-                if (cal.get(Calendar.HOUR_OF_DAY) >= currentHourInt && cal.get(Calendar.DAY_OF_YEAR) == nowCal.get(Calendar.DAY_OF_YEAR)) {
-                    val hour = cal.get(Calendar.HOUR_OF_DAY)
-                    val t = temps.getDouble(i).toFloat()
-                    val c = codes.getInt(i)
-                    hourlyResult.add(HourlyWeather(hourOfDay = hour, tempC = t, weatherCode = c))
-                    if (hourlyResult.size == 4) break
-                }
+            if (date != null && date.time >= currentHourStart) {
+                val hour = Calendar.getInstance(inFormat.timeZone).apply {
+                    time = date
+                }.get(Calendar.HOUR_OF_DAY)
+                hourlyResult.add(
+                    HourlyWeather(
+                        hourOfDay = hour,
+                        tempC = temps.getDouble(i).toFloat(),
+                        weatherCode = codes.getInt(i)
+                    )
+                )
+                if (hourlyResult.size == 4) break
             }
-        }
-
-        var fallbackIdx = 0
-        while (hourlyResult.size < 4 && fallbackIdx < times.length()) {
-            val tStr = times.getString(fallbackIdx)
-            val date = inFormat.parse(tStr)
-            if (date != null) {
-                val cal = Calendar.getInstance().apply { time = date }
-                val hour = cal.get(Calendar.HOUR_OF_DAY)
-                val t = temps.getDouble(fallbackIdx).toFloat()
-                val c = codes.getInt(fallbackIdx)
-                if (hourlyResult.none { it.hourOfDay == hour }) {
-                    hourlyResult.add(HourlyWeather(hourOfDay = hour, tempC = t, weatherCode = c))
-                }
-            }
-            fallbackIdx++
         }
 
         WeatherInfo(
@@ -826,6 +805,8 @@ suspend fun fetchOpenMeteoWeather(lat: Double, lon: Double, cityName: String): W
             currentWeatherCode = currentCode,
             hourlyList = hourlyResult
         )
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         Log.e("DeskClockWeather", "Failed to fetch Open-Meteo", e)
         null
@@ -874,25 +855,31 @@ suspend fun checkForAppUpdate(currentVersionName: String): AppUpdateInfo? = with
             setRequestProperty("Accept", "application/vnd.github.v3+json")
         }
 
-        if (conn.responseCode == 200) {
-            val responseText = conn.inputStream.bufferedReader().use { it.readText() }
-            val root = JSONObject(responseText)
-            val tagName = root.optString("tag_name", "")
-            val htmlUrl = root.optString("html_url", "https://github.com/linzin86/LinzinDeskClock/releases")
+        try {
+            if (conn.responseCode == 200) {
+                val responseText = conn.inputStream.bufferedReader().use { it.readText() }
+                val root = JSONObject(responseText)
+                val tagName = root.optString("tag_name", "")
+                val htmlUrl = root.optString("html_url", "https://github.com/linzin86/LinzinDeskClock/releases")
 
-            val cleanLatest = tagName.trim().removePrefix("v").removePrefix("V")
-            val cleanCurrent = currentVersionName.trim().removePrefix("v").removePrefix("V")
+                val cleanLatest = tagName.trim().removePrefix("v").removePrefix("V")
+                val cleanCurrent = currentVersionName.trim().removePrefix("v").removePrefix("V")
 
-            val isNewer = isVersionNewer(cleanLatest, cleanCurrent)
+                val isNewer = isVersionNewer(cleanLatest, cleanCurrent)
 
-            AppUpdateInfo(
-                hasUpdate = isNewer,
-                latestVersion = tagName,
-                releaseUrl = if (htmlUrl.isNotBlank()) htmlUrl else "https://github.com/linzin86/LinzinDeskClock/releases"
-            )
-        } else {
-            null
+                AppUpdateInfo(
+                    hasUpdate = isNewer,
+                    latestVersion = tagName,
+                    releaseUrl = if (htmlUrl.isNotBlank()) htmlUrl else "https://github.com/linzin86/LinzinDeskClock/releases"
+                )
+            } else {
+                null
+            }
+        } finally {
+            conn.disconnect()
         }
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         Log.e("DeskClockUpdate", "Check update failed", e)
         null
@@ -928,7 +915,8 @@ private fun Modifier.applyTiramisuBurnInShader(phase: Int): Modifier = composed 
             renderEffect = RenderEffect
                 .createRuntimeShaderEffect(shader, "composable")
                 .asComposeRenderEffect()
-        } catch (e: Throwable) {
+        } catch (e: Exception) {
+            Log.w("DeskClockBurnIn", "Unable to apply burn-in shader", e)
             renderEffect = null
         }
     }
@@ -3631,13 +3619,16 @@ fun DeskClockScreen(
         mutableStateOf(prefs.getBoolean("pref_show_calendar_events", false))
     }
     var calendarEventsList by remember { mutableStateOf<List<UpcomingCalendarEvent>>(emptyList()) }
+    val coroutineScope = rememberCoroutineScope()
 
     val calendarPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { isGranted ->
         showCalendarEvents = isGranted
         if (isGranted) {
-            calendarEventsList = fetchUpcomingCalendarEvents(context)
+            coroutineScope.launch {
+                calendarEventsList = fetchUpcomingCalendarEvents(context)
+            }
         }
     }
 
@@ -3715,7 +3706,7 @@ fun DeskClockScreen(
 
                 // 當擁有權限、在雙區塊模式且功能已開啟但目前無資料時觸發刷新
                 if ((hasFine || hasCoarse) && weatherEnabled && layoutMode != ClockLayoutMode.SINGLE && weatherInfo == null) {
-                    CoroutineScope(Dispatchers.IO).launch {
+                    coroutineScope.launch {
                         fetchAndApplyWeather(context, currentLocationStr) { data ->
                             if (data != null) {
                                 weatherInfo = data
@@ -4124,7 +4115,9 @@ fun DeskClockScreen(
                         ) == PackageManager.PERMISSION_GRANTED
                         if (hasCalPerm) {
                             showCalendarEvents = true
-                            calendarEventsList = fetchUpcomingCalendarEvents(context)
+                            coroutineScope.launch {
+                                calendarEventsList = fetchUpcomingCalendarEvents(context)
+                            }
                         } else {
                             calendarPermissionLauncher.launch(Manifest.permission.READ_CALENDAR)
                         }
@@ -4143,15 +4136,23 @@ fun DeskClockScreen(
                 updateInfo = updateInfo,
                 isCheckingUpdate = isCheckingUpdate,
                 onCheckUpdateClick = {
-                    CoroutineScope(Dispatchers.Main).launch {
+                    coroutineScope.launch {
                         isCheckingUpdate = true
                         val result = checkForAppUpdate(currentVersionName)
                         isCheckingUpdate = false
                         updateInfo = result
                         if (result == null) {
-                            Toast.makeText(context, "檢查更新失敗，請確認網路連線", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(
+                                context,
+                                context.getString(R.string.toast_update_failed),
+                                Toast.LENGTH_SHORT
+                            ).show()
                         } else if (!result.hasUpdate) {
-                            Toast.makeText(context, "目前已是最新版本 ($currentVersionName)", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(
+                                context,
+                                context.getString(R.string.toast_update_latest, currentVersionName),
+                                Toast.LENGTH_SHORT
+                            ).show()
                         }
                     }
                 },
@@ -6114,7 +6115,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
      * 針對 HONOR (MagicOS) 採用雙重間隔補發機制以確保退出鎖死
      */
     private fun safelyResetDeviceState() {
-        CoroutineScope(Dispatchers.IO).launch {
+        lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val p1 = ProcessBuilder("sh", "-c", "cmd device_state state reset").start()
                 p1.waitFor()
@@ -6146,7 +6147,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             return
         }
 
-        CoroutineScope(Dispatchers.Main).launch {
+        lifecycleScope.launch {
             window.navigationBarColor = AndroidGraphicsColor.BLACK
             window.statusBarColor = AndroidGraphicsColor.BLACK
 
@@ -6161,6 +6162,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     private var hasHingeSensor = false
     private var isClamshell = false
+    private var isDeviceStateRequestPending = false
     private var lastRecordedHingeAngle: Float = -1f
     private var isNonFoldableBypassed = false
 
@@ -6201,6 +6203,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         sensorManager = getSystemService(SENSOR_SERVICE) as SensorManager
         hingeAngleSensor = sensorManager.getDefaultSensor(Sensor.TYPE_HINGE_ANGLE)
         hasHingeSensor = (hingeAngleSensor != null)
+        isClamshell = hasHingeSensor && isTallAspectRatio()
 
         if (!hasHingeSensor) {
             foldState = "NO_HINGE"
@@ -6240,18 +6243,12 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             }
 
             val baseDensity = LocalDensity.current
-            val clampedDensity = remember(baseDensity) {
-                androidx.compose.ui.unit.Density(
-                    density = baseDensity.density,
-                    fontScale = baseDensity.fontScale.coerceAtMost(1.15f)
-                )
-            }
 
-            // 同時提供隔離後的 Context、Configuration 與字體縮放上限保護
+            // 同時提供隔離後的 Context、Configuration 與系統字體縮放
             CompositionLocalProvider(
                 LocalContext provides localizedContext,
                 LocalConfiguration provides localizedConfig,
-                LocalDensity provides clampedDensity
+                LocalDensity provides baseDensity
             ) {
                 MaterialTheme(colorScheme = DeskClockColorScheme) {
                     val appPrefs = remember { getSharedPreferences("desk_clock_prefs", Context.MODE_PRIVATE) }
@@ -6353,7 +6350,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     override fun onPause() {
         super.onPause()
-        // 若處於外螢幕時鐘畫面，保留感應器監聽以確保能感應後續展開動作
+        // Keep listening through onPause while showing the clock; onStop unregisters the sensor.
         if (!showClockScreen) {
             sensorManager.unregisterListener(this)
         }
@@ -6374,7 +6371,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         }
 
         // 一般大摺疊機：離開 APP 時釋放全域覆寫鎖定並重置狀態
-        if (isRearDisplayActive || showClockScreen) {
+        if (isRearDisplayActive || showClockScreen || isDeviceStateRequestPending) {
+            isDeviceStateRequestPending = false
             isRearDisplayActive = false
             showClockScreen = false
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -6387,14 +6385,16 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     override fun onDestroy() {
         super.onDestroy()
         setImmersiveMode(window, false)
-        safelyResetDeviceState()
     }
 
     override fun onSensorChanged(event: SensorEvent?) {
         if (event?.sensor?.type == Sensor.TYPE_HINGE_ANGLE) {
             val currentAngle = event.values[0]
             lastRecordedHingeAngle = currentAngle
-            foldState = "${currentAngle.toInt()}°"
+            val newFoldState = "${currentAngle.toInt()}°"
+            if (foldState != newFoldState) {
+                foldState = newFoldState
+            }
 
             if (isClamshell || isNonFoldableBypassed) {
                 return
@@ -6428,8 +6428,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
             // 半摺角度 (30° ~ 120°)：觸發外螢幕橫向時鐘
             if (currentAngle in 30f..120f) {
-                if (!showClockScreen) {
-                    showClockScreen = true
+                if (!showClockScreen && !isDeviceStateRequestPending) {
 
                     val prefs = getSharedPreferences("desk_clock_prefs", Context.MODE_PRIVATE)
                     val isFlipped = prefs.getBoolean("pref_flip_screen_180", false)
@@ -6445,11 +6444,30 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
                     val needsStateOverride = !isTallAspectRatio() || !isRearDisplayActive
                     if (needsStateOverride) {
-                        isRearDisplayActive = true
-                        executeShellCommand("cmd device_state state $targetStateId")
+                        isDeviceStateRequestPending = true
+                        executeShellCommand("cmd device_state state $targetStateId") { succeeded ->
+                            isDeviceStateRequestPending = false
+                            if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                                if (succeeded) {
+                                    safelyResetDeviceState()
+                                }
+                                return@executeShellCommand
+                            }
+                            if (succeeded && lastRecordedHingeAngle in 30f..120f) {
+                                isRearDisplayActive = true
+                                showClockScreen = true
+                                triggerImmersiveCleanUp()
+                            } else {
+                                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                                if (succeeded) {
+                                    safelyResetDeviceState()
+                                }
+                            }
+                        }
+                    } else {
+                        showClockScreen = true
+                        triggerImmersiveCleanUp()
                     }
-
-                    triggerImmersiveCleanUp()
                 }
             }
         }

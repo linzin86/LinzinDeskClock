@@ -62,13 +62,3 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.test.manifest)
     debugImplementation(libs.androidx.compose.ui.tooling)
 }
-
-configurations.all {
-    resolutionStrategy.eachDependency {
-        if (requested.group.startsWith("androidx.compose.") &&
-            requested.group != "androidx.compose.material3"
-        ) {
-            useVersion("1.7.8")
-        }
-    }
-}
